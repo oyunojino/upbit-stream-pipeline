@@ -1,3 +1,5 @@
 websocket-client
 confluent-kafka
 clickhouse-connect
+dbt-core==1.12.7
+dbt-clickhouse==1.10.4

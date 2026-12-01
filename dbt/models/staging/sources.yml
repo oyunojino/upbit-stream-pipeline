@@ -1,0 +1,7 @@
+version: 2
+
+sources:
+  - name: market
+    schema: market
+    tables:
+      - name: raw_trades

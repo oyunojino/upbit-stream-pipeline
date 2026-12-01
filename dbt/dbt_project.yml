@@ -1,0 +1,12 @@
+name: upbit_dbt
+version: "1.0.0"
+profile: upbit_dbt
+
+model-paths: ["models"]
+
+models:
+  upbit_dbt:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

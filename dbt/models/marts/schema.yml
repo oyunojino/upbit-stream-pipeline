@@ -1,0 +1,11 @@
+version: 2
+
+models:
+  - name: mart_candles_1m
+    columns:
+      - name: market
+        data_tests:
+          - not_null
+      - name: candle_ts
+        data_tests:
+          - not_null

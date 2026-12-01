@@ -1,0 +1,13 @@
+upbit_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: clickhouse
+      driver: http
+      host: localhost
+      port: 8123
+      user: pipeline
+      password: pipeline
+      schema: market
+      secure: false
+      threads: 1
