@@ -1,0 +1,96 @@
+# upbit-stream-pipeline
+
+업비트 실시간 체결 데이터를 수집해 Redpanda(Kafka 호환)를 거쳐 ClickHouse에 적재하는 스트리밍 파이프라인입니다.
+수집 중 연결 끊김, Consumer 장애, 중복 처리 상황에서 데이터를 잃지 않고 결과를 일관되게 유지하는 것에 초점을 맞췄습니다.
+
+## 구성
+
+```mermaid
+flowchart LR
+    U[업비트 WebSocket<br/>trade] --> P[Producer<br/>재연결, 키 기반 적재]
+    P --> R[(Redpanda<br/>upbit.trade.v1)]
+    R --> C[Consumer<br/>배치 적재, 저장 후 커밋]
+    C --> CH[(ClickHouse<br/>market.raw_trades)]
+```
+
+| 구성 요소 | 역할 |
+|---|---|
+| Producer (`producer.py`) | 체결 수신, 수신 시각 추가, 종목 코드를 키로 토픽에 적재 |
+| Redpanda | 수집과 적재를 분리하는 버퍼. 7일간 메시지 보관 |
+| Consumer (`consumer.py`) | 500건 또는 2초 단위로 모아 ClickHouse에 적재 |
+| ClickHouse | `ReplacingMergeTree`로 중복 제거, 원본(raw) 테이블 보관 |
+
+## 기술 스택
+
+Python 3.12, websocket-client, confluent-kafka, clickhouse-connect, Redpanda, ClickHouse, Docker Compose
+
+## 실행 방법
+
+```bash
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+docker compose up -d          # Redpanda, ClickHouse (처음 한 번 sql/001_init.sql 자동 실행)
+docker exec -it redpanda rpk topic create upbit.trade.v1 -p 3
+python producer.py            # 터미널 1
+python consumer.py            # 터미널 2
+```
+
+적재 확인
+```bash
+docker exec -it clickhouse clickhouse-client --user pipeline --password pipeline \
+  --query "SELECT count() FROM market.raw_trades FINAL"
+```
+DB 계정(`pipeline`)은 로컬 개발용 값입니다.
+
+## 설계 결정
+
+| 결정 | 이유 |
+|---|---|
+| 종목 코드를 메시지 키로 사용 | 같은 종목은 같은 파티션에 쌓여 종목별 순서가 유지된다 |
+| INSERT 성공 후에 오프셋 커밋 | 중간에 죽어도 데이터가 사라지지 않는다 (at-least-once) |
+| `ReplacingMergeTree`, 키 `(market, sequential_id)` | 재처리로 생기는 중복을 저장 단계에서 제거한다 (멱등 적재) |
+| 금액과 수량을 `Decimal(18,8)`로 저장 | float은 `8.878e-05`처럼 오차를 낼 수 있다 |
+| 시각은 UTC로 저장 | 표시할 때만 한국 시간으로 변환한다 |
+| 수신 시각(`_received_at`)을 함께 저장 | 체결 시각과 비교해 수집 지연을 측정할 수 있다 |
+
+`sequential_id`는 체결마다 고유하지만 순서는 보장되지 않는다고 업비트 문서에 명시되어 있어, 정렬이 아니라 중복 판별에만 사용합니다.
+
+## 장애 실험
+
+### 1. 같은 구간 재처리 (중복 적재)
+Consumer 그룹의 오프셋을 처음으로 되돌려 3,705건을 다시 적재했습니다.
+
+| 시점 | 전체 행 수 | `FINAL` 기준 행 수 |
+|---|---|---|
+| 실험 전 | 3,705 | 3,705 |
+| 재적재 직후 | 4,910 | 3,705 |
+| `OPTIMIZE ... FINAL` 후 | 3,705 | 3,705 |
+
+중복은 백그라운드 병합 때 제거되므로 병합 전에는 전체 행 수가 늘어나 보이고, `FINAL`로 읽으면 항상 원래 건수입니다.
+
+### 2. Consumer 강제 종료 후 재시작
+Producer가 도는 상태에서 Consumer를 `kill -9`로 종료했습니다.
+- 종료 직후: 책갈피 4,004, 토픽 끝 4,168, LAG 164 (Consumer가 없는 동안에도 데이터는 토픽에 쌓임)
+- 재시작 후 최종 결과: (측정값 기입)
+
+### 3. WebSocket 연결 끊김
+- 네트워크를 끊었을 때 ping 응답 없음으로 감지하고, 재연결 간격이 1, 2, 4, 8, 16, 30, 30초로 늘어난 뒤 복구되었습니다.
+- 서버 측에서 연결을 닫는 경우(종료 코드 1002)에도 1초 후 자동으로 재연결되었습니다.
+
+## 한계와 알려진 사항
+
+- 업비트 WebSocket은 놓친 데이터를 다시 보내주지 않아, 끊긴 동안의 체결은 수집되지 않습니다.
+- Redpanda는 단일 노드라 복제본이 없습니다. 개발 환경 기준입니다.
+- 현재 수집 종목은 KRW-BTC 하나이고, 처리량 측정은 아직 하지 않았습니다.
+- 변환할 수 없는 메시지는 현재 건너뛰고 건수만 기록합니다.
+
+## 예정
+
+- 불량 메시지를 별도 토픽(DLQ)으로 분리
+- dbt로 정제와 마트 모델링, 데이터 품질 테스트
+- Airflow 일 배치와 백필
+- 처리량과 지연 측정, Grafana 대시보드
+
+## 참고
+
+업비트 Open API 이용약관에 따라 원본 시세 데이터는 저장소에 포함하지 않습니다.
