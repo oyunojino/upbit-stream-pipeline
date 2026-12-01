@@ -4,7 +4,8 @@ upbit_dbt:
     dev:
       type: clickhouse
       driver: http
-      host: localhost
+#      host: localhost
+      host: "{{ env_var('CH_HOST', 'localhost') }}"
       port: 8123
       user: pipeline
       password: pipeline

@@ -29,7 +29,7 @@ Python 3.12, websocket-client, confluent-kafka, clickhouse-connect, Redpanda, Cl
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-docker compose up -d          # Redpanda, ClickHouse (처음 한 번 sql/001_init.sql 자동 실행)
+docker compose up -d --build   # Redpanda, ClickHouse, Airflow
 docker exec -it redpanda rpk topic create upbit.trade.v1 -p 3
 python producer.py            # 터미널 1
 python consumer.py            # 터미널 2
@@ -63,6 +63,14 @@ Consumer가 ClickHouse에 넣기 전에 다음을 검사합니다. 통과하지 
 | `mart_candles_1m` | table | 종목별 1분 봉(시가, 고가, 저가, 종가, 거래량, 체결 수, 매수/매도 거래량) |
 
 `dbt test` 10개: 필수 컬럼 `not_null`, `ask_bid` 허용값, 중복 키 없음, 가격과 수량 양수, 봉의 고가와 저가 정합성.
+
+## 스케줄링 (Airflow)
+
+`upbit_dbt_daily` DAG가 매일 01:00(한국 시간)에 `dbt run`, `dbt test`를 순서대로 실행합니다.
+테스트가 실패하면 DAG 실행이 실패로 표시됩니다.
+dbt는 Airflow의 패키지와 충돌하지 않도록 이미지 안의 별도 가상환경에 설치했습니다.
+
+http://localhost:8080 에서 확인할 수 있고, 로컬 개발용 설정(`airflow standalone`, 인증 생략)입니다.
 
 ## 설계 결정
 
@@ -118,6 +126,7 @@ Consumer가 없는 동안에도 데이터는 토픽에 쌓였고, 종료 시점�
 - 업비트 WebSocket은 놓친 데이터를 다시 보내주지 않아, 끊긴 동안의 체결은 수집되지 않습니다.
 - Redpanda는 단일 노드라 복제본이 없습니다. 개발 환경 기준입니다.
 - 현재 수집 종목은 KRW-BTC 하나이고, 처리량 측정은 아직 하지 않았습니다.
+- Airflow는 단일 컨테이너(SQLite) 개발 구성이라, 컨테이너를 새로 만들면 실행 이력이 초기화됩니다.
 
 ## 예정
 

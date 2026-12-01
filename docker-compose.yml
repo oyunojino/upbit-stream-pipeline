@@ -41,5 +41,24 @@ services:
       timeout: 5s
       retries: 12
 
+  airflow:
+    build: ./airflow
+    container_name: airflow
+    command: standalone
+    ports:
+      - "8080:8080"
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      CH_HOST: clickhouse
+      DBT_TARGET_PATH: /tmp/dbt_target
+      DBT_LOG_PATH: /tmp/dbt_logs
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./dbt:/opt/dbt
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
 volumes:
   ch_data:
