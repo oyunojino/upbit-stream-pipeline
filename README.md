@@ -63,6 +63,7 @@ Consumer가 ClickHouse에 넣기 전에 다음을 검사합니다. 통과하지 
 | `mart_candles_1m` | table | 종목별 1분 봉(시가, 고가, 저가, 종가, 거래량, 체결 수, 매수/매도 거래량) |
 
 `dbt test` 10개: 필수 컬럼 `not_null`, `ask_bid` 허용값, 중복 키 없음, 가격과 수량 양수, 봉의 고가와 저가 정합성.
+![dbt 계보](docs/images/lineage.png)
 
 ## 스케줄링 (Airflow)
 

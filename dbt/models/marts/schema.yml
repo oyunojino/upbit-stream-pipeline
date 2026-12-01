@@ -2,10 +2,19 @@ version: 2
 
 models:
   - name: mart_candles_1m
+    description: "종목별 1분 봉. 시가, 고가, 저가, 종가, 거래량, 체결 수를 집계한 테이블"
+    meta:
+      owner: data-platform
     columns:
       - name: market
+        description: "종목 코드"
         data_tests:
           - not_null
       - name: candle_ts
+        description: "봉 시작 시각(UTC, 1분 단위)"
         data_tests:
           - not_null
+      - name: total_volume
+        description: "해당 1분 동안의 총 체결 수량"
+      - name: trade_count
+        description: "해당 1분 동안의 체결 건수"

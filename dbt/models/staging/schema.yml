@@ -2,19 +2,30 @@ version: 2
 
 models:
   - name: stg_trades
+    description: "raw_trades에서 중복을 제거(FINAL)하고 한국 시간, 체결 금액, 수집 지연을 추가한 정제 뷰"
+    meta:
+      owner: data-platform
     columns:
       - name: market
+        description: "종목 코드 (예: KRW-BTC)"
         data_tests:
           - not_null
       - name: sequential_id
+        description: "업비트 체결 고유 번호. (market, sequential_id)가 중복 판별 키"
         data_tests:
           - not_null
+      - name: trade_ts_kst
+        description: "체결 시각(한국 시간)"
       - name: price
+        description: "체결 가격(원)"
         data_tests:
           - not_null
       - name: ask_bid
+        description: "ASK는 매도, BID는 매수 체결"
         data_tests:
           - not_null
           - accepted_values:
               arguments:
                 values: ["ASK", "BID"]
+      - name: ingest_delay_ms
+        description: "체결 시각부터 수집 시각까지의 지연(ms)"

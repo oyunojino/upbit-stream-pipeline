@@ -3,5 +3,7 @@ version: 2
 sources:
   - name: market
     schema: market
+    description: "Consumer가 Redpanda에서 읽어 적재한 업비트 체결 원본"
     tables:
       - name: raw_trades
+        description: "업비트 체결 원본. ReplacingMergeTree라 읽을 때 FINAL로 중복을 제거해야 한다."
