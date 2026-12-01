@@ -1,3 +1,4 @@
+import os
 import json
 import signal
 import time
@@ -8,11 +9,13 @@ import clickhouse_connect
 from confluent_kafka import Consumer, Producer
 
 KAFKA_BOOTSTRAP = "localhost:19092"
-TOPIC = "upbit.trade.v1"
+TOPIC = os.getenv("TOPIC", "upbit.trade.v1")
+TABLE = os.getenv("TABLE", "raw_trades")
 DLQ_TOPIC = "upbit.trade.dlq"
-GROUP_ID = "clickhouse-loader"
-BATCH_SIZE = 500
-BATCH_TIMEOUT_SEC = 2.0
+GROUP_ID = os.getenv("GROUP_ID", "clickhouse-loader")
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "500"))
+BATCH_TIMEOUT_SEC = float(os.getenv("BATCH_TIMEOUT_SEC", "2.0"))
+EXIT_WHEN_IDLE_SEC = float(os.getenv("EXIT_WHEN_IDLE_SEC", "0"))
 
 COLUMNS = [
     "market", "sequential_id", "trade_ts", "event_ts", "received_at",
@@ -79,7 +82,7 @@ def on_dlq_delivery(err, msg):
 def insert_with_retry(client, rows):
     for attempt in range(5):
         try:
-            client.insert("raw_trades", rows, column_names=COLUMNS)
+            client.insert(TABLE, rows, column_names=COLUMNS)
             return
         except Exception as e:
             wait = min(2 ** attempt, 30)
@@ -120,6 +123,9 @@ def main():
     batch_started = time.time()
     inserted = 0
     dlq_count = 0
+    first_msg_at = None
+    last_flush_at = None
+    last_activity = time.time()
 
     def send_to_dlq(msg, reason):
         payload = {
@@ -139,13 +145,14 @@ def main():
         dlq_producer.poll(0)
 
     def flush():
-        nonlocal rows, pending, inserted
+        nonlocal rows, pending, inserted, last_flush_at
         if rows:
             insert_with_retry(client, rows)          # 1) 정상 데이터 저장
         remaining = dlq_producer.flush(10)           # 2) DLQ 전송 완료 확인
         if remaining > 0 or dlq_failed > 0:
             raise RuntimeError("DLQ 전송 실패, 커밋하지 않고 종료")
         consumer.commit(asynchronous=False)          # 3) 마지막에 책갈피
+        last_flush_at = time.time()
         inserted += len(rows)
         print(f"처리 {pending}건 (적재 {len(rows)}건, 누적 {inserted}건, DLQ 누적 {dlq_count}건)")
         rows = []
@@ -158,6 +165,9 @@ def main():
                 if msg.error():
                     print("에러:", msg.error())
                 else:
+                    if first_msg_at is None:
+                        first_msg_at = time.time()
+                    last_activity = time.time()
                     if pending == 0:
                         batch_started = time.time()
                     pending += 1
@@ -171,12 +181,18 @@ def main():
 
             if pending and (pending >= BATCH_SIZE or time.time() - batch_started >= BATCH_TIMEOUT_SEC):
                 flush()
+                if EXIT_WHEN_IDLE_SEC and first_msg_at and pending == 0 \
+                        and time.time() - last_activity > EXIT_WHEN_IDLE_SEC:
+                    break
 
         if pending:
             flush()   # 종료 전에 남은 것을 마저 처리
     finally:
         consumer.close()
         print(f"Consumer 종료 (적재 {inserted}건, DLQ {dlq_count}건)")
+        if first_msg_at and last_flush_at:
+            elapsed = last_flush_at - first_msg_at
+            print(f"처리량: {inserted}건 / {elapsed:.2f}초 = 초당 {inserted / elapsed:,.0f}건")
 
 
 if __name__ == "__main__":
