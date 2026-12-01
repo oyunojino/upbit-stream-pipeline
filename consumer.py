@@ -5,10 +5,11 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import clickhouse_connect
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, Producer
 
 KAFKA_BOOTSTRAP = "localhost:19092"
 TOPIC = "upbit.trade.v1"
+DLQ_TOPIC = "upbit.trade.dlq"
 GROUP_ID = "clickhouse-loader"
 BATCH_SIZE = 500
 BATCH_TIMEOUT_SEC = 2.0
@@ -19,6 +20,11 @@ COLUMNS = [
 ]
 
 stop = False
+dlq_failed = 0
+
+
+class InvalidTrade(ValueError):
+    pass
 
 
 def ms_to_dt(ms):
@@ -28,17 +34,46 @@ def ms_to_dt(ms):
 
 def parse_trade(raw):
     d = json.loads(raw, parse_float=Decimal)
+    if not isinstance(d, dict):
+        raise InvalidTrade("메시지가 JSON 객체가 아님")
+
+    price = Decimal(str(d["trade_price"]))
+    volume = Decimal(str(d["trade_volume"]))
+    seq = int(d["sequential_id"])
+
+    if price <= 0:
+        raise InvalidTrade(f"trade_price가 0 이하: {price}")
+    if volume <= 0:
+        raise InvalidTrade(f"trade_volume이 0 이하: {volume}")
+    if d["ask_bid"] not in ("ASK", "BID"):
+        raise InvalidTrade(f"ask_bid 값 이상: {d['ask_bid']}")
+    if seq <= 0:
+        raise InvalidTrade(f"sequential_id가 0 이하: {seq}")
+
     return (
         d["code"],
-        int(d["sequential_id"]),
+        seq,
         ms_to_dt(int(d["trade_timestamp"])),
         ms_to_dt(int(d["timestamp"])),
         ms_to_dt(int(d["_received_at"])),
-        Decimal(str(d["trade_price"])),
-        Decimal(str(d["trade_volume"])),
+        price,
+        volume,
         d["ask_bid"],
         d["stream_type"],
     )
+
+
+def reason_of(e):
+    if isinstance(e, KeyError):
+        return f"필수 필드 누락: {e.args[0]}"
+    return f"{type(e).__name__}: {e}"
+
+
+def on_dlq_delivery(err, msg):
+    global dlq_failed
+    if err is not None:
+        dlq_failed += 1
+        print("DLQ 전송 실패:", err)
 
 
 def insert_with_retry(client, rows):
@@ -73,20 +108,48 @@ def main():
         "auto.offset.reset": "earliest",
         "enable.auto.commit": False,
     })
+    dlq_producer = Producer({
+        "bootstrap.servers": KAFKA_BOOTSTRAP,
+        "acks": "all",
+        "enable.idempotence": True,
+    })
     consumer.subscribe([TOPIC])
 
     rows = []
+    pending = 0          # 이번 배치에서 읽은 메시지 수 (정상 + 불량)
     batch_started = time.time()
     inserted = 0
-    skipped = 0
+    dlq_count = 0
+
+    def send_to_dlq(msg, reason):
+        payload = {
+            "reason": reason,
+            "source_topic": msg.topic(),
+            "source_partition": msg.partition(),
+            "source_offset": msg.offset(),
+            "failed_at": int(time.time() * 1000),
+            "raw": (msg.value() or b"").decode("utf-8", errors="replace"),
+        }
+        dlq_producer.produce(
+            DLQ_TOPIC,
+            key=msg.key(),
+            value=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            on_delivery=on_dlq_delivery,
+        )
+        dlq_producer.poll(0)
 
     def flush():
-        nonlocal rows, inserted
-        insert_with_retry(client, rows)        # 1) 먼저 DB에 저장
-        consumer.commit(asynchronous=False)    # 2) 성공한 뒤에 책갈피
+        nonlocal rows, pending, inserted
+        if rows:
+            insert_with_retry(client, rows)          # 1) 정상 데이터 저장
+        remaining = dlq_producer.flush(10)           # 2) DLQ 전송 완료 확인
+        if remaining > 0 or dlq_failed > 0:
+            raise RuntimeError("DLQ 전송 실패, 커밋하지 않고 종료")
+        consumer.commit(asynchronous=False)          # 3) 마지막에 책갈피
         inserted += len(rows)
-        print(f"적재 {len(rows)}건 (누적 {inserted}건, 건너뜀 {skipped}건)")
+        print(f"처리 {pending}건 (적재 {len(rows)}건, 누적 {inserted}건, DLQ 누적 {dlq_count}건)")
         rows = []
+        pending = 0
 
     try:
         while not stop:
@@ -95,22 +158,25 @@ def main():
                 if msg.error():
                     print("에러:", msg.error())
                 else:
+                    if pending == 0:
+                        batch_started = time.time()
+                    pending += 1
                     try:
-                        if not rows:
-                            batch_started = time.time()
                         rows.append(parse_trade(msg.value()))
                     except (KeyError, ValueError, TypeError, InvalidOperation) as e:
-                        skipped += 1
-                        print("변환 실패, 건너뜀:", repr(e))
+                        reason = reason_of(e)
+                        send_to_dlq(msg, reason)
+                        dlq_count += 1
+                        print("DLQ로 보냄:", reason)
 
-            if rows and (len(rows) >= BATCH_SIZE or time.time() - batch_started >= BATCH_TIMEOUT_SEC):
+            if pending and (pending >= BATCH_SIZE or time.time() - batch_started >= BATCH_TIMEOUT_SEC):
                 flush()
 
-        if rows:
-            flush()   # 종료 전에 남은 것을 마저 저장
+        if pending:
+            flush()   # 종료 전에 남은 것을 마저 처리
     finally:
         consumer.close()
-        print(f"Consumer 종료 (적재 {inserted}건, 건너뜀 {skipped}건)")
+        print(f"Consumer 종료 (적재 {inserted}건, DLQ {dlq_count}건)")
 
 
 if __name__ == "__main__":
